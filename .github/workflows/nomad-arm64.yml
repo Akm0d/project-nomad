@@ -7,80 +7,196 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/nomad-arm64.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/nomad-arm64.yml']
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: nomad-arm64
+  group: nomad-arm64-${{ github.event_name == 'pull_request' && github.run_id || 'release' }}
   cancel-in-progress: false
 
+env:
+  UPSTREAM: Crosstalk-Solutions/project-nomad
+  IMAGE: ghcr.io/akm0d/project-nomad
+  MIRROR: upstream-stable
+
 jobs:
-  publish:
-    if: github.repository == 'Akm0d/project-nomad' && github.ref == 'refs/heads/main'
+  check:
+    if: github.repository == 'Akm0d/project-nomad'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
-    env:
-      IMAGE: ghcr.io/akm0d/project-nomad
-      UPSTREAM: Crosstalk-Solutions/project-nomad
+    outputs:
+      publish: ${{ steps.build.outputs.publish }}
+      rev: ${{ steps.release.outputs.rev }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
     steps:
-      - name: Resolve the upstream stable release
+      - name: Resolve the stable release and check the last published snapshot
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
-          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable release tag"; exit 1; }
-          echo "TAG=$tag" >> "$GITHUB_ENV"
-          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          version=${tag#v}
+          git init -q src
+          git -C src fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" "refs/tags/$tag"
+          rev=$(git -C src rev-parse 'FETCH_HEAD^{commit}')
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Selected [$tag](https://github.com/$UPSTREAM/commit/$rev)" >> "$GITHUB_STEP_SUMMARY"
+          fork="https://github.com/$GITHUB_REPOSITORY.git"
+          head=$(git ls-remote --heads "$fork" "refs/heads/$MIRROR")
+          if [[ -n "$head" ]]; then
+            git -C src fetch --quiet --depth=1 "$fork" "refs/heads/$MIRROR"
+            msg=$(git -C src log -1 --format=%s FETCH_HEAD)
+            [[ "$msg" =~ ^NOMAD-arm64\ ([0-9]+\.[0-9]+\.[0-9]+)\ ([0-9a-f]{40})$ ]] || { echo "Unmanaged mirror branch"; exit 1; }
+            old=${BASH_REMATCH[1]}
+            if [[ "$old" == "$version" ]]; then
+              [[ "$msg" == "NOMAD-arm64 $version $rev" ]] || { echo "Release tag moved"; exit 1; }
+              if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+                echo 'skip=true' >> "$GITHUB_OUTPUT"
+                echo "Already published $version" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              [[ "$(printf '%s\n' "$old" "$version" | sort -V | tail -1)" == "$version" ]] || { echo "Refusing downgrade"; exit 1; }
+            fi
+          fi
 
-      - name: Check the published version
-        id: check
+      - name: Check whether upstream now ships native ARM64 images
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          for ref in "project-nomad:$VERSION" project-nomad-sidecar-updater:latest; do
+            image="ghcr.io/crosstalk-solutions/$ref"
+            if info=$(docker buildx imagetools inspect "$image" --raw 2>/dev/null); then
+              if ! jq -e '.manifests' <<<"$info" >/dev/null; then
+                info=$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>/dev/null || echo null)
+              fi
+              if jq -e 'any(.. | objects; .architecture? == "arm64" and .os? == "linux")' <<<"$info" >/dev/null; then
+                echo "::warning::Upstream $ref offers ARM64. Review switching to official images."
+                echo "**Native ARM64 detected:** $ref" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "No linux/arm64 entry detected for $ref" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              echo "::warning::Could not check upstream architecture for $ref"
+            fi
+          done
+
+      - name: Build and smoke-test the unmodified release
+        if: steps.release.outputs.skip != 'true'
+        id: build
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          REV: ${{ steps.release.outputs.rev }}
+        run: |
+          set -euo pipefail
+          git -C src archive "$REV" | docker build --platform linux/arm64 \
+            --build-arg "VERSION=$VERSION" --build-arg "VCS_REF=$REV" \
+            --build-arg "BUILD_DATE=$(date -u +%FT%TZ)" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.description=Unofficial ARM64 build of $UPSTREAM $VERSION" \
+            --label "org.opencontainers.image.vendor=$GITHUB_REPOSITORY_OWNER" \
+            -t "$IMAGE:$VERSION" -
+          test "$(docker image inspect -f '{{.Architecture}}' "$IMAGE:$VERSION")" = arm64
+          docker run --rm --network none --entrypoint node "$IMAGE:$VERSION" -e \
+            'require("node:assert").strictEqual(require("/app/version.json").version,process.argv[1])' "$VERSION"
+
+          # Ephemeral fixtures. No host Docker socket, mounted secrets, or production storage.
+          docker pull mysql:8.0
+          docker pull redis:7-alpine
+          docker network create --internal test-net
+          trap 'docker rm -fv nomad_admin mysql redis >/dev/null 2>&1 || true; docker network rm test-net >/dev/null || true' EXIT
+          docker run -d --network test-net --name mysql -e MYSQL_RANDOM_ROOT_PASSWORD=yes \
+            -e MYSQL_DATABASE=nomad -e MYSQL_USER=nomad -e MYSQL_PASSWORD=fixture mysql:8.0
+          docker run -d --network test-net --name redis redis:7-alpine
+          timeout 180 bash -c 'until docker exec mysql mysql -h127.0.0.1 -unomad -pfixture nomad -e "SELECT 1" >/dev/null 2>&1; do sleep 3; done'
+          docker run -d --network test-net --name nomad_admin \
+            -e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=8080 -e URL=http://localhost:8080 \
+            -e LOG_LEVEL=info -e APP_KEY="$(openssl rand -hex 24)" -e DB_HOST=mysql \
+            -e DB_PORT=3306 -e DB_DATABASE=nomad -e DB_NAME=nomad -e DB_USER=nomad \
+            -e DB_PASSWORD=fixture -e DB_SSL=false -e REDIS_HOST=redis -e REDIS_PORT=6379 \
+            "$IMAGE:$VERSION"
+          if ! timeout 240 bash -c 'until docker exec nomad_admin curl -fsS --max-time 5 http://127.0.0.1:8080/api/health | jq -e ".status == \"ok\"" >/dev/null; do sleep 4; done'; then
+            docker logs --tail 60 nomad_admin
+            exit 1
+          fi
+          sleep 10
+          docker exec nomad_admin curl -fsS --max-time 5 http://127.0.0.1:8080/api/health | jq -e '.status == "ok"'
+          if [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            docker save "$IMAGE:$VERSION" | gzip -1 > nomad.tar.gz
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: steps.build.outputs.publish == 'true'
+        with:
+          name: tested-arm64
+          path: nomad.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      REV: ${{ needs.check.outputs.rev }}
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-arm64
+      - name: Prepare a fork snapshot without importing upstream workflows
+        run: |
+          set -euo pipefail
+          docker load -i nomad.tar.gz
+          test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:$VERSION")" = "$REV"
+          git init -q mirror
+          cd mirror
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --quiet --depth=1 "https://github.com/$UPSTREAM.git" "refs/tags/$TAG"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$REV"
+          git read-tree "$REV"
+          git ls-files -z -- .github/workflows | git update-index --force-remove -z --stdin
+          tree=$(git write-tree)
+          parents=()
+          head=$(git ls-remote --heads origin "refs/heads/$MIRROR")
+          if [[ -n "$head" ]]; then
+            git fetch -q origin "refs/heads/$MIRROR"
+            previous=$(git log -1 --format=%s FETCH_HEAD)
+            [[ "$previous" =~ ^NOMAD-arm64\ ([0-9]+\.[0-9]+\.[0-9]+)\ ([0-9a-f]{40})$ ]] || exit 1
+            old=${BASH_REMATCH[1]}
+            [[ "$old" != "$VERSION" && "$(printf '%s\n' "$old" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]] || exit 1
+            parents=(-p FETCH_HEAD)
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          snap=$(git commit-tree "$tree" "${parents[@]}" -m "NOMAD-arm64 $VERSION $REV")
+          git update-ref "refs/heads/$MIRROR" "$snap"
+
+      - name: Publish tested image, then record the release in the fork
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" > version.txt 2> inspect.err; then
-            if docker buildx imagetools inspect "$IMAGE:latest" > latest.txt 2>/dev/null &&
-              grep -q '^Digest:' version.txt &&
-              diff <(grep '^Digest:' version.txt) <(grep '^Digest:' latest.txt); then
-              echo "Already published $VERSION" >> "$GITHUB_STEP_SUMMARY"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "Version exists but latest differs. Check for rollback or an incomplete push before promoting manually."
-              exit 1
-            fi
-          else
-            cat inspect.err
-            grep -Eiq 'not found|manifest unknown|name unknown|404|403 Forbidden' inspect.err || exit 1
-          fi
-
-      - name: Build and verify the exact release
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          git init -q source
-          git -C source fetch --depth=1 "https://github.com/$UPSTREAM.git" "refs/tags/$TAG"
-          rev=$(git -C source rev-parse 'FETCH_HEAD^{commit}')
-          git -C source archive "$rev" | docker build --platform linux/arm64 \
-            --build-arg "VERSION=$VERSION" --build-arg "VCS_REF=$rev" \
-            --build-arg "BUILD_DATE=$(date -u +%FT%TZ)" \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.description=Unofficial ARM64 build of $UPSTREAM $TAG" \
-            --label "org.opencontainers.image.vendor=$GITHUB_REPOSITORY_OWNER" \
-            -t "$IMAGE:$VERSION" -
-          test "$(docker image inspect -f '{{.Architecture}}' "$IMAGE:$VERSION")" = arm64
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --entrypoint node "$IMAGE:$VERSION" -e \
-            'require("node:assert").strictEqual(require("/app/version.json").version,process.argv[1])' "$VERSION"
-          echo "Built $UPSTREAM@$rev as $IMAGE:$VERSION" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Push the version tag before latest
-        if: steps.check.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
           docker push "$IMAGE:$VERSION"
           docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
           docker push "$IMAGE:latest"
+          gh auth setup-git
+          git -C mirror push origin "refs/heads/$MIRROR:refs/heads/$MIRROR"
+          echo "Published $IMAGE:$VERSION and latest from $REV" >> "$GITHUB_STEP_SUMMARY"
