@@ -1,0 +1,86 @@
+name: Publish NOMAD ARM64
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 12 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nomad-arm64.yml']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: nomad-arm64
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Akm0d/project-nomad' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/akm0d/project-nomad
+      UPSTREAM: Crosstalk-Solutions/project-nomad
+    steps:
+      - name: Resolve the upstream stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable release tag"; exit 1; }
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+
+      - name: Check the published version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" > version.txt 2> inspect.err; then
+            if docker buildx imagetools inspect "$IMAGE:latest" > latest.txt 2>/dev/null &&
+              grep -q '^Digest:' version.txt &&
+              diff <(grep '^Digest:' version.txt) <(grep '^Digest:' latest.txt); then
+              echo "Already published $VERSION" >> "$GITHUB_STEP_SUMMARY"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Version exists but latest differs. Check for rollback or an incomplete push before promoting manually."
+              exit 1
+            fi
+          else
+            cat inspect.err
+            grep -Eiq 'not found|manifest unknown|name unknown|404|403 Forbidden' inspect.err || exit 1
+          fi
+
+      - name: Build and verify the exact release
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git init -q source
+          git -C source fetch --depth=1 "https://github.com/$UPSTREAM.git" "refs/tags/$TAG"
+          rev=$(git -C source rev-parse 'FETCH_HEAD^{commit}')
+          git -C source archive "$rev" | docker build --platform linux/arm64 \
+            --build-arg "VERSION=$VERSION" --build-arg "VCS_REF=$rev" \
+            --build-arg "BUILD_DATE=$(date -u +%FT%TZ)" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.description=Unofficial ARM64 build of $UPSTREAM $TAG" \
+            --label "org.opencontainers.image.vendor=$GITHUB_REPOSITORY_OWNER" \
+            -t "$IMAGE:$VERSION" -
+          test "$(docker image inspect -f '{{.Architecture}}' "$IMAGE:$VERSION")" = arm64
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint node "$IMAGE:$VERSION" -e \
+            'require("node:assert").strictEqual(require("/app/version.json").version,process.argv[1])' "$VERSION"
+          echo "Built $UPSTREAM@$rev as $IMAGE:$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Push the version tag before latest
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$VERSION"
+          docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
