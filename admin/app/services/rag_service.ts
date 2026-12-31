@@ -49,13 +49,22 @@ import { ZIMExtractionService } from './zim_extraction_service.js'
 import { chunkTextHash, dedupeZimChunks } from '../utils/zim_chunk_dedupe.js'
 import { ZIM_BATCH_SIZE } from '../../constants/zim_extraction.js'
 import { hasMoreArticleBatches, zimBatchEmbedFailed } from '../utils/zim_batch_decision.js'
-import { EMBEDDING_MODEL_NAME } from '../../constants/ollama.js'
+import {
+  embeddingProfile,
+  embeddingText,
+  resolveEmbeddingModel,
+  validateEmbeddings,
+} from '../utils/rag_embedding_profile.js'
+import { EMBEDDING_MODEL_NAME as DEFAULT_MODEL } from '../../constants/ollama.js'
 import {
   ProcessAndEmbedFileResponse,
   ProcessZIMFileResponse,
   RAGResult,
   RerankedRAGResult,
 } from '../../types/rag.js'
+
+const profile = embeddingProfile(process.env, DEFAULT_MODEL)
+const EMBEDDING_MODEL_NAME = profile.model
 
 export type EmbedSingleFileFailureCode =
   | 'not_found'
@@ -78,8 +87,8 @@ export class RagService {
   // every embed call — ~45% of per-document Qdrant time on large ingestions (#1129)
   private ensuredCollections = new Set<string>()
   public static UPLOADS_STORAGE_PATH = 'storage/kb_uploads'
-  public static CONTENT_COLLECTION_NAME = 'nomad_knowledge_base'
-  public static EMBEDDING_DIMENSION = 768 // Nomic Embed Text v1.5 dimension is 768
+  public static CONTENT_COLLECTION_NAME = profile.collection
+  public static EMBEDDING_DIMENSION = profile.dimensions
   // Upper bound on distinct sources returned by Qdrant's facet API. Real
   // NOMADs cap out at a few hundred ZIM files + uploaded PDFs; 10k leaves
   // generous headroom without paying the cost of an unbounded request.
@@ -96,8 +105,8 @@ export class RagService {
   // (numbers, symbols, abbreviations) tokenize denser
   // than plain prose (~3), so 2 avoids context overflows
   // Nomic Embed Text v1.5 uses task-specific prefixes for optimal performance
-  public static SEARCH_DOCUMENT_PREFIX = 'search_document: '
-  public static SEARCH_QUERY_PREFIX = 'search_query: '
+  public static SEARCH_DOCUMENT_PREFIX = profile.documentPrefix
+  public static SEARCH_QUERY_PREFIX = profile.queryPrefix
   public static EMBEDDING_BATCH_SIZE = 8 // Conservative batch size for low-end hardware
 
   constructor(
@@ -169,6 +178,14 @@ export class RagService {
             distance: 'Cosine',
           },
         })
+      }
+
+      if (profile.custom && collectionExists) {
+        const info = await this.qdrant!.getCollection(collectionName)
+        const vectors = info.config.params.vectors
+        if (vectors?.size !== dimensions || vectors?.distance !== 'Cosine') {
+          throw new Error('Incompatible Qdrant collection for configured embedding model')
+        }
       }
 
       // Create payload indexes for faster filtering (idempotent — Qdrant ignores duplicates)
@@ -367,12 +384,12 @@ export class RagService {
 
       if (!this.embeddingModelVerified) {
         const allModels = await this.ollamaService.getModels(true)
-        const embeddingModel =
-          allModels.find((model) => model.name === EMBEDDING_MODEL_NAME) ??
-          allModels.find((model) => model.name.toLowerCase().includes('nomic-embed-text'))
+        const embeddingModel = resolveEmbeddingModel(profile, allModels)
 
         if (!embeddingModel) {
           try {
+            if (profile.custom)
+              throw new Error('Configured remote embedding model missing from model list')
             const downloadResult = await this.ollamaService.ensureModel(EMBEDDING_MODEL_NAME)
             if (!downloadResult.success) {
               throw new Error(downloadResult.message || 'Unknown error during model download')
@@ -413,7 +430,7 @@ export class RagService {
       // Prepare all chunk texts with prefix and truncation
       const prefixedChunks: string[] = []
       for (let i = 0; i < chunks.length; i++) {
-        let chunkText = chunks[i]
+        let chunkText = embeddingText(profile, chunks[i])
 
         // Final safety check: ensure chunk + prefix fits
         const prefixText = RagService.SEARCH_DOCUMENT_PREFIX
@@ -450,6 +467,7 @@ export class RagService {
           batch
         )
 
+        validateEmbeddings(profile, response.embeddings, batch.length)
         embeddings.push(...response.embeddings)
 
         if (onProgress) {
@@ -1036,9 +1054,7 @@ export class RagService {
 
       if (!this.embeddingModelVerified) {
         const allModels = await this.ollamaService.getModels(true)
-        const embeddingModel =
-          allModels.find((model) => model.name === EMBEDDING_MODEL_NAME) ??
-          allModels.find((model) => model.name.toLowerCase().includes('nomic-embed-text'))
+        const embeddingModel = resolveEmbeddingModel(profile, allModels)
 
         if (!embeddingModel) {
           logger.warn(`[RAG] ${EMBEDDING_MODEL_NAME} not found. Cannot perform similarity search.`)
@@ -1058,7 +1074,10 @@ export class RagService {
       // Ensure query doesn't exceed token limit
       const prefixTokens = this.estimateTokenCount(RagService.SEARCH_QUERY_PREFIX)
       const maxQueryTokens = RagService.MAX_SAFE_TOKENS - prefixTokens
-      const truncatedQuery = this.truncateToTokenLimit(processedQuery, maxQueryTokens)
+      const truncatedQuery = this.truncateToTokenLimit(
+        embeddingText(profile, processedQuery),
+        maxQueryTokens
+      )
 
       const prefixedQuery = RagService.SEARCH_QUERY_PREFIX + truncatedQuery
       logger.debug(`[RAG] Generating embedding with prefix: "${RagService.SEARCH_QUERY_PREFIX}"`)
@@ -1076,6 +1095,8 @@ export class RagService {
         this.resolvedEmbeddingModel ?? EMBEDDING_MODEL_NAME,
         [prefixedQuery]
       )
+
+      validateEmbeddings(profile, response.embeddings, 1)
 
       // Perform semantic search with a higher limit to enable reranking
       const searchLimit = limit * 3 // Get more results for reranking
