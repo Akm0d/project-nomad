@@ -1,0 +1,38 @@
+name: Native Bifrost NOMAD plugin
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['integrations/bifrost-nomad/**', '.github/workflows/bifrost-nomad.yml']
+  push:
+    branches: [main]
+    paths: ['integrations/bifrost-nomad/**', '.github/workflows/bifrost-nomad.yml']
+permissions:
+  contents: read
+jobs:
+  paired-build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: maximhq/bifrost
+          ref: refs/tags/transports/v2.10.0
+          path: release
+          persist-credentials: false
+      - name: Verify release and build both artifacts with one Go dependency graph
+        run: |
+          test "$(git -C release rev-parse HEAD)" = 285b7e10fb13180c93c8d07d4aeba777c302dcbb
+          bash integrations/bifrost-nomad/build.sh release 2.10.0
+      - name: Check plugin initialization in the real ARM64 gateway
+        run: bash integrations/bifrost-nomad/smoke.sh bifrost-nomad:2.10.0
+      - name: Save tested pair
+        run: docker save bifrost-nomad:2.10.0 | gzip -1 > bifrost-nomad-arm64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-nomad-arm64
+          path: bifrost-nomad-arm64.tar.gz
+          retention-days: 5
+          compression-level: 0
