@@ -1032,7 +1032,8 @@ export class RagService {
      */
     minFinalScore: number = 0,
     /** Optional sink for the floor's counts; see RetrievalFloorStats. */
-    floorOut?: RetrievalFloorStats
+    floorOut?: RetrievalFloorStats,
+    propagateErrors = false
   ): Promise<Array<{ text: string; score: number; metadata?: Record<string, any> }>> {
     try {
       logger.debug(`[RAG] Starting similarity search for query: "${query}"`)
@@ -1057,6 +1058,7 @@ export class RagService {
         const embeddingModel = resolveEmbeddingModel(profile, allModels)
 
         if (!embeddingModel) {
+          if (propagateErrors) throw new Error('Embedding model unavailable')
           logger.warn(`[RAG] ${EMBEDDING_MODEL_NAME} not found. Cannot perform similarity search.`)
           this.embeddingModelVerified = false
           return []
@@ -1232,6 +1234,7 @@ export class RagService {
       }))
     } catch (error) {
       logger.error({ err: error }, '[RAG] Error searching similar documents')
+      if (propagateErrors) throw error
       return []
     }
   }

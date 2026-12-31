@@ -1,3 +1,4 @@
+import { referenceSearch } from '../utils/reference_search.js'
 import { RagService } from '#services/rag_service'
 import { EmbedFileJob } from '#jobs/embed_file_job'
 import KbRatioRegistry from '#models/kb_ratio_registry'
@@ -14,6 +15,18 @@ import { sanitizeCollectionName } from '../../constants/kb_collections.js'
 @inject()
 export default class RagController {
   constructor(private ragService: RagService) { }
+
+  public async referenceSearch({ request, response }: HttpContext) {
+    response.header('Cache-Control', 'no-store')
+    const result = await referenceSearch(
+      process.env,
+      request.header('authorization'),
+      request.body()?.query,
+      (query, collection) =>
+        this.ragService.searchSimilarDocuments(query, 5, 0.4, collection, undefined, 0.45, undefined, true)
+    )
+    return response.status(result.status).json(result.body)
+  }
 
   public async upload({ request, response }: HttpContext) {
     const uploadedFile = request.file('file')

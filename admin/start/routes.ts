@@ -450,6 +450,7 @@ documented(router.get('/api/chat/suggestions', [ChatsController, 'suggestions'])
 
 router
   .group(() => {
+    router.post('/search', [RagController, 'referenceSearch'])
     documented(router.post('/upload', [RagController, 'upload']), {
       summary: 'Upload a file for RAG',
       tags: ['rag'],
