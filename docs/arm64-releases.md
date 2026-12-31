@@ -1,13 +1,12 @@
 # ARM64 release operations
 
-The [workflow](../.github/workflows/nomad-arm64.yml) tracks stable releases from Crosstalk-Solutions/project-nomad. Enable Actions on the fork and check the first run after merge. The schedule is 12:17 UTC daily. A manual run on main uses the same checks. Pull requests can test the build without publishing.
+The [workflow](../.github/workflows/nomad-arm64.yml) checks the latest non-prerelease at 12:17 UTC daily and on relevant main changes. PRs build and test without publishing. Manual runs can publish from main. The repository token requires packages and contents write access in the publisher only.
 
-- The build uses the upstream release tag directly. A clean MySQL and Redis fixture tests startup and /api/health, including a second check after ten seconds. The fixture does not exercise a database upgrade, host Docker integration or optional applications.
-- The publisher loads the tested artifact on a separate runner. It pushes the numeric tag and latest to ghcr.io/akm0d/project-nomad before recording the release on upstream-stable. This snapshot branch preserves the release tree except for .github/workflows. Its commit subject records the original SHA. Keep local edits off that branch. The workflow never force-pushes or merges application code into main.
-- The repository token needs packages:write and contents:write in the publish job. The first package usually starts private. Keep it private and authenticate the host with read:packages, or explicitly choose public visibility for anonymous pulls. No credentials belong in Compose or this repository.
-- Only the image is published. Hosts do not update until an operator changes or redeploys the Compose service. Keep the prior digest and a restorable database backup before an upgrade. A downgrade after migrations may require restoring that backup.
-- A registry push and a Git push cannot be atomic. On a partial failure check the version and latest tags, image revision label, and snapshot branch before retrying. A retry can rebuild an unpublished snapshot version. A completed snapshot skips rebuilding that version. A moved tag, downgrade, or unrecognized snapshot commit stops the workflow.
-- The run summary checks whether upstream publishes ARM64 application and updater images. Review native support before switching. No automatic provider change occurs.
+- Numeric tags are plain upstream releases. The upstream tag tracks a tested build of the current release. When upgrading this pipeline within one release the existing numeric tag stays intact.
+- The enhanced image is tagged latest and VERSION-akmod.RUN.ATTEMPT. Pin a digest for rollback. The displayed version remains the upstream version. Check the OCI revision for the fork commit and io.nomad.upstream for the release commit.
+- The build applies the cumulative application diff since 59a4f1b (the fork before its first application patch) to a clean release tree. Only admin, Dockerfile, install and integrations are included. Never change the baseline without reviewing that diff. A conflict, moved release, downgrade or failed check blocks publishing. Review application changes before merging.
+- Both images must pass architecture, version and startup checks with fresh MySQL and Redis. These fixtures do not test upgrades, model quality or real host mounts. On success the upstream-stable mirror records the plain release tree without workflows and a Fork trailer for deduplication.
+- Tag updates and Git pushes are separate operations. Check the summary, digests and mirror after partial failure. A retry can publish another versioned tag. Hosts require a separate deployment. Back up the database and retain the previous digest before any upgrade. Restoring an older schema may require the backup.
 
 ## Optional independent schedule monitor
 
