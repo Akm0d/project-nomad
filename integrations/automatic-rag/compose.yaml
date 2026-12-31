@@ -1,0 +1,20 @@
+name: nomad-retrieval
+services:
+  relay:
+    image: node:22.23.5-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /srv
+    command: ["node", "relay.mjs"]
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./relay.mjs:/srv/relay.mjs:ro
+      - ./trace.mjs:/srv/trace.mjs:ro
+      - ./pilot.mjs:/srv/pilot.mjs:ro
+      - ./private/reference_token:/run/secrets/reference_token:ro
+    environment:
+      OTLP_HTTP_PORT: "${OTLP_HTTP_PORT:-}"
+      PHOENIX_PROJECT: "${PHOENIX_PROJECT:-Bifrost}"
